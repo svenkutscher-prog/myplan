@@ -6604,18 +6604,37 @@ document.addEventListener('touchend', e=>{
       .map(i=>{
         const base = `${i.time} ${i.dish}${i.ratio<1?' (½)':''}`;
         used[base] = (used[base]||0) + 1;
-        return { ...i, label: used[base]>1 ? `${base} ${used[base]}` : base };
+        const dish = dishByName(i.dish), kcal = Math.round(effectiveKcal(dish)*i.ratio);
+        return { ...i, kcal, label: `${used[base]>1 ? `${base} ${used[base]}` : base} · ${kcal} kcal` };
       });
+  }
+
+  /* Snack-Favoriten (★) mit denselben Werten wie die Snack-Chips unter "Heute" */
+  function snackItems(){
+    return snacks.filter(s=> s.favorite).map(s=>{
+      const amt = s.amount||1, isDish = s.source==='dish';
+      const src = isDish ? dishByName(s.name) : pantryItem(s.name);
+      const val = (fnDish, per)=> isDish ? fnDish(src)*amt : nutrientContribution({unit:src.unit, amount:amt}, src[per]);
+      const kcal = src ? Math.round(val(effectiveKcal,'kcalPerUnit')) : (s.kcal||0);
+      const name = s.name+snackAmountLabel(amt, src ? src.unit : '');
+      return { name, kcal,
+        fiber: src ? Math.round(val(effectiveFiber,'fiberPerUnit')*10)/10 : 0,
+        protein: src ? Math.round(val(calculatedProtein,'proteinPerUnit')*10)/10 : 0,
+        fat: src ? Math.round(val(effectiveFat,'fatPerUnit')*10)/10 : 0,
+        water: src && isDish ? Math.round(dishWaterMl(src)*amt) : 0,
+        label: `+ ${name} · ${kcal} kcal` };
+    }).sort((a,b)=> a.kcal-b.kcal);
   }
 
   async function publish(){
     const days = {};
     for(let n=0;n<7;n++){ const d = addDays(todayStr(), n); days[d] = openItems(d); }
-    const json = JSON.stringify(days);
+    const data = { Days: days, Snacks: snackItems(), KcalMax: kcalLimit() };
+    const json = JSON.stringify(data);
     if(json===lastJson) return;
     if(!planId){ const recs = await atList('WatchPlan'); if(recs[0]) planId = recs[0].id; }
-    if(planId) await atUpdate('WatchPlan', planId, { Days: days });
-    else planId = (await atCreate('WatchPlan', { Days: days })).id;
+    if(planId) await atUpdate('WatchPlan', planId, data);
+    else planId = (await atCreate('WatchPlan', data)).id;
     lastJson = json;
   }
 
@@ -6650,6 +6669,18 @@ document.addEventListener('touchend', e=>{
     }
   }
 
+  async function bookExtra(f){
+    const v = { kcal:Number(f.Kcal)||0, fiber:Number(f.Fiber)||0, protein:Number(f.Protein)||0, fat:Number(f.Fat)||0 };
+    const rec = await atCreateLogEntry({ Date:f.Date, Type:'extra', Name:f.Name, Kcal:v.kcal, Fiber:v.fiber, Protein:v.protein, Fat:v.fat, Time:f.CheckedAt, Source:'snack' });
+    logEntries.push({ id:rec.id, date:f.Date, type:'extra', name:f.Name, ...v, ml:0, time:f.CheckedAt, checkedAt:'', slotId:'', source:'snack' });
+    const ml = Number(f.Water)||0;
+    if(ml>0){
+      const w = await atCreate('LogEntries', { Date:f.Date, Type:'water', Name:'Wasser', Ml:ml, Time:f.CheckedAt });
+      water.push({ id:w.id, date:f.Date, ml, time:f.CheckedAt });
+      logEntries.push({ id:w.id, date:f.Date, type:'water', name:'Wasser', kcal:0, fiber:0, protein:0, fat:0, ml, time:f.CheckedAt, checkedAt:'', slotId:'' });
+    }
+  }
+
   async function importDone(){
     const done = await atList('WatchDone');
     if(!done.length) return;
@@ -6666,6 +6697,12 @@ document.addEventListener('touchend', e=>{
     let count = 0;
     for(const r of done){
       const f = r.fields, key = f.Date+'|'+f.SlotId;
+      if(f.Extra){
+        if(!(await claim(r.id))) continue;
+        try{ await bookExtra(f); count++; }
+        catch(e){ console.error(e); await atCreate('WatchDone', f); }
+        continue;
+      }
       if(!dishByName(f.DishName)) continue;          // bleibt liegen, bis das Gericht geladen ist
       if(!(await claim(r.id))) continue;
       if(known.has(key)) continue;
@@ -6678,7 +6715,7 @@ document.addEventListener('touchend', e=>{
     if(count){
       await computeShoppingNeeds();
       render();
-      setStatus(`${count} Mahlzeit(en) von der Watch übernommen`);
+      setStatus(`${count} Eintrag/Einträge von der Watch übernommen`);
     }
   }
 

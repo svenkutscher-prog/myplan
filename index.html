@@ -6571,5 +6571,131 @@ document.addEventListener('touchend', e=>{
    })();
 </script>
 
+<script>
+/* ===== Apple Watch: Mahlzeiten abhaken (Kurzbefehl) =====
+   Eigenständiger Zusatzblock. 1) schreibt die offenen Mahlzeiten der nächsten 7 Tage nach "WatchPlan",
+   2) verbucht die an der Watch abgehakten Einträge aus "WatchDone". Einrichtung: nouri_watch.sql */
+(function(){
+  let timer = null, busy = false, lastJson = '', planId = null;
+
+  function openItems(date){
+    const wd = weekdayOf(date);
+    const slots = isAiActiveForDate(wd, date) ? (weekPlanAI[wd]||[]) : (weekPlan[wd]||[]);
+    const items = [];
+    slots.forEach(slot=>{
+      const swap = daySwaps.find(s=> s.date===date && s.slotId===slot.id);
+      const dish = dishByName(swap ? swap.dishName : slot.dishName);
+      if(!dish) return;
+      const split = portionSplits.find(s=> s.date===date && s.slotId===slot.id);
+      if(split){
+        items.push({ slot:slot.id+'__1', time:slot.time, dish:dish.name, ratio:0.5 });
+        if(!(split.targetDate && split.targetDate!==split.date))
+          items.push({ slot:slot.id+'__2', time:split.secondTime||slot.time, dish:dish.name, ratio:0.5 });
+      }else items.push({ slot:slot.id, time:slot.time, dish:dish.name, ratio:1 });
+    });
+    portionSplits.filter(s=> s.targetDate===date && s.date!==date).forEach(s=>{
+      if(dishByName(s.dishName)) items.push({ slot:s.slotId+'__2', time:s.secondTime||s.originalTime||'12:00', dish:s.dishName, ratio:0.5 });
+    });
+    const used = {};
+    return items
+      .filter(i=> !logEntries.some(l=> l.date===date && l.type==='plan' &&
+        (l.slotId ? l.slotId===i.slot : (l.name===i.dish && l.time===i.time))))
+      .sort((a,b)=> a.time.localeCompare(b.time))
+      .map(i=>{
+        const base = `${i.time} ${i.dish}${i.ratio<1?' (½)':''}`;
+        used[base] = (used[base]||0) + 1;
+        return { ...i, label: used[base]>1 ? `${base} ${used[base]}` : base };
+      });
+  }
+
+  async function publish(){
+    const days = {};
+    for(let n=0;n<7;n++){ const d = addDays(todayStr(), n); days[d] = openItems(d); }
+    const json = JSON.stringify(days);
+    if(json===lastJson) return;
+    if(!planId){ const recs = await atList('WatchPlan'); if(recs[0]) planId = recs[0].id; }
+    if(planId) await atUpdate('WatchPlan', planId, { Days: days });
+    else planId = (await atCreate('WatchPlan', { Days: days })).id;
+    lastJson = json;
+  }
+
+  /* Löscht den Watch-Eintrag und meldet, ob DIESES Gerät ihn bekommen hat (verhindert doppeltes Buchen) */
+  async function claim(id){
+    const res = await fetch(`${SB_REST}/records?id=eq.${encodeURIComponent(id)}`,
+      { method:'DELETE', headers:{ ...SB_HEADERS, Prefer:'return=representation' } });
+    if(!res.ok) throw new Error(await sbError(res));
+    return (await res.json()).length > 0;
+  }
+
+  async function book(f){
+    const dish = dishByName(f.DishName);
+    if(!dish) throw new Error('Gericht nicht gefunden: '+f.DishName);
+    const ratio = Number(f.Ratio)||1;
+    const vals = {
+      kcal: Math.round(effectiveKcal(dish)*ratio),
+      fiber: Math.round(effectiveFiber(dish)*ratio*10)/10,
+      protein: Math.round(calculatedProtein(dish)*ratio*10)/10,
+      fat: Math.round(effectiveFat(dish)*ratio*10)/10
+    };
+    const rec = await atCreate('LogEntries', { Date:f.Date, Type:'plan', Name:dish.name, Kcal:vals.kcal, Fiber:vals.fiber,
+      Protein:vals.protein, Fat:vals.fat, Time:f.Time, CheckedAt:f.CheckedAt, SlotId:f.SlotId });
+    logEntries.push({ id:rec.id, date:f.Date, type:'plan', name:dish.name, ...vals, ml:0, time:f.Time, checkedAt:f.CheckedAt, slotId:f.SlotId, source:'' });
+    await adjustPantryForDish(dish, -1, ratio);
+    const ml = Math.round(dishWaterMl(dish)*ratio);
+    if(ml>0){
+      const w = await atCreate('LogEntries', { Date:f.Date, Type:'water', Name:'Wasser', Ml:ml, Time:f.CheckedAt });
+      water.push({ id:w.id, date:f.Date, ml, time:f.CheckedAt });
+      logEntries.push({ id:w.id, date:f.Date, type:'water', name:'Wasser', kcal:0, fiber:0, protein:0, fat:0, ml, time:f.CheckedAt, checkedAt:'', slotId:'' });
+      waterLinkedToFoodId[rec.id] = w.id;
+    }
+  }
+
+  async function importDone(){
+    const done = await atList('WatchDone');
+    if(!done.length) return;
+    /* Frischen Stand holen, damit nichts doppelt gebucht wird */
+    const logs = await atList('LogEntries');
+    await reloadPantryFresh();
+    const known = new Set(logs.filter(r=> r.fields.Type==='plan').map(r=> r.fields.Date+'|'+r.fields.SlotId));
+    logs.forEach(r=>{
+      if(logEntries.some(l=> l.id===r.id)) return;
+      const f = r.fields;
+      logEntries.push({ id:r.id, date:f.Date, type:f.Type, name:f.Name, kcal:Number(f.Kcal)||0, fiber:Number(f.Fiber)||0, protein:Number(f.Protein)||0, fat:Number(f.Fat)||0, ml:Number(f.Ml)||0, time:f.Time||'', checkedAt:f.CheckedAt||'', slotId:f.SlotId||'', source:f.Source||'' });
+      if(f.Type==='water') water.push({ id:r.id, date:f.Date, ml:Number(f.Ml)||0, time:f.Time||'' });
+    });
+    let count = 0;
+    for(const r of done){
+      const f = r.fields, key = f.Date+'|'+f.SlotId;
+      if(!dishByName(f.DishName)) continue;          // bleibt liegen, bis das Gericht geladen ist
+      if(!(await claim(r.id))) continue;
+      if(known.has(key)) continue;
+      try{ await book(f); known.add(key); count++; }
+      catch(e){
+        console.error(e);
+        if(!logEntries.some(l=> l.date===f.Date && l.slotId===f.SlotId)) await atCreate('WatchDone', f); // nichts gebucht -> zurücklegen
+      }
+    }
+    if(count){
+      await computeShoppingNeeds();
+      render();
+      setStatus(`${count} Mahlzeit(en) von der Watch übernommen`);
+    }
+  }
+
+  async function sync(){
+    if(busy || NOURI_ROLLE==='einkauf' || !dishes.length) return;
+    busy = true;
+    try{ await importDone(); await publish(); }
+    catch(e){ console.warn('Watch-Abgleich fehlgeschlagen', e); }
+    finally{ busy = false; }
+  }
+  function soon(){ clearTimeout(timer); timer = setTimeout(sync, 1500); }
+
+  const originalRenderToday = renderToday;
+  renderToday = function(){ const r = originalRenderToday.apply(this, arguments); soon(); return r; };
+  document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') soon(); });
+  soon();
+})();
+</script>
 </body>
 </html>
